@@ -4218,6 +4218,393 @@ def _make_object(coll, name, verts, faces, obj_type, wall_name="", course=-1):
 
 
 # --------------------------------------------------------------------------
+# materials
+# --------------------------------------------------------------------------
+# Every material is procedural - built from shader nodes here, so nothing has
+# to travel with the add-on. The wood reads its grain from two properties on
+# each object: the direction the fibres run and a point on the pith, the
+# centre of the tree it was cut from. For a log that is its own axis, so the
+# barrel shows long streaks and the sawn ends show growth rings; a board's
+# pith lies off to one side, which is what puts the arched figure on its face.
+
+MATERIAL_KEY = "logcabin_material"
+GRAIN_DIR_KEY = "logcabin_grain_dir"
+GRAIN_ORIGIN_KEY = "logcabin_grain_origin"
+
+# (label, IFC name, (dark, mid, light) in sRGB). All timber shares the finish.
+TIMBER_FINISHES = {
+    "FRESH": (
+        "Fresh Pine",
+        "Pine, untreated",
+        ((0.64, 0.47, 0.30), (0.80, 0.63, 0.43), (0.90, 0.76, 0.56)),
+    ),
+    "HONEY": (
+        "Honey Stain",
+        "Pine, honey stain",
+        ((0.42, 0.24, 0.10), (0.62, 0.38, 0.16), (0.74, 0.50, 0.24)),
+    ),
+    "WEATHERED": (
+        "Weathered Grey",
+        "Pine, weathered",
+        ((0.34, 0.32, 0.30), (0.52, 0.50, 0.47), (0.66, 0.64, 0.60)),
+    ),
+    "DARK": (
+        "Dark Stain",
+        "Pine, dark stain",
+        ((0.16, 0.10, 0.07), (0.26, 0.17, 0.11), (0.35, 0.24, 0.16)),
+    ),
+}
+
+# key -> (Blender name, IFC name, IFC category, (dark, mid, light) in sRGB,
+# transparency). Timber takes its names and colours from the finish instead.
+_MATERIALS = {
+    "timber": ("LogCabin Timber", None, "wood", None, 0.0),
+    "plywood": (
+        "LogCabin Plywood", "Spruce plywood", "wood",
+        ((0.72, 0.58, 0.40), (0.86, 0.74, 0.56), (0.93, 0.85, 0.68)), 0.0,
+    ),
+    "slate": (
+        "LogCabin Slate", "Slate", "stone",
+        ((0.13, 0.14, 0.16), (0.22, 0.23, 0.26), (0.32, 0.33, 0.36)), 0.0,
+    ),
+    "metal": (
+        "LogCabin Galvanised Steel", "Galvanised steel sheet", "steel",
+        ((0.58, 0.60, 0.62), (0.66, 0.68, 0.70), (0.74, 0.76, 0.78)), 0.0,
+    ),
+    "steel": (
+        "LogCabin Steel", "Steel", "steel",
+        ((0.26, 0.27, 0.29), (0.30, 0.31, 0.33), (0.36, 0.37, 0.39)), 0.0,
+    ),
+    "concrete": (
+        "LogCabin Concrete", "Concrete", "concrete",
+        ((0.48, 0.47, 0.45), (0.60, 0.59, 0.57), (0.70, 0.69, 0.66)), 0.0,
+    ),
+    "glass": (
+        "LogCabin Glass", "Glass", "glass",
+        ((0.85, 0.92, 0.92), (0.85, 0.92, 0.92), (0.85, 0.92, 0.92)), 0.7,
+    ),
+    "insulation": (
+        "LogCabin Wool", "Sheep's wool insulation", "insulation",
+        ((0.78, 0.72, 0.58), (0.88, 0.83, 0.70), (0.95, 0.92, 0.82)), 0.0,
+    ),
+}
+
+_WOOD_KINDS = {
+    "log", "joist", "purlin", "rafter", "lath", "fascia", "frame", "spline", "door",
+}
+
+
+def _material_key(kind, name, props):
+    """Which material an object of this kind and name is made of."""
+    if kind in _WOOD_KINDS:
+        return "timber"
+    if kind == "covering":
+        if "Metal" in name:
+            return "metal"
+        if "Wood" in name or props.roof_covering == "SHINGLES":
+            return "timber"
+        return "slate"
+    return {
+        "sheet": "plywood",
+        "bracket": "steel",
+        "pile": "concrete",
+        "window": "glass",
+        "insulation": "insulation",
+    }.get(kind, "timber")
+
+
+def _material_spec(key, props):
+    """(Blender name, IFC name, IFC category, palette, transparency)."""
+    blender_name, ifc_name, category, palette, transparency = _MATERIALS[key]
+    if key == "timber":
+        _label, ifc_name, palette = TIMBER_FINISHES[props.timber_finish]
+    return blender_name, ifc_name, category, palette, transparency
+
+
+def _linear(channel):
+    """sRGB to the linear values Blender's colour sockets take."""
+    if channel <= 0.04045:
+        return channel / 12.92
+    return ((channel + 0.055) / 1.055) ** 2.4
+
+
+def _socket(node, *names):
+    """The first input the node has under any of these names - Principled
+    inputs were renamed across Blender versions."""
+    for name in names:
+        if name in node.inputs:
+            return node.inputs[name]
+    return None
+
+
+def _wood_nodes(tree, palette, contrast):
+    """Grain from the object's own pith line: rings by distance from it,
+    streaks stretched along it. Returns (colour, roughness, height) sockets."""
+    nodes, links = tree.nodes, tree.links
+
+    def add(kind, x, y, **settings):
+        node = nodes.new(kind)
+        node.location = (x, y)
+        for key, value in settings.items():
+            setattr(node, key, value)
+        return node
+
+    def vmath(operation, x, y):
+        return add("ShaderNodeVectorMath", x, y, operation=operation)
+
+    def op(operation, x, y, *values):
+        node = add("ShaderNodeMath", x, y, operation=operation)
+        for i, value in enumerate(values):
+            if value is not None:
+                node.inputs[i].default_value = value
+        return node
+
+    geometry = add("ShaderNodeTexCoord", -1600, 0)
+    origin = add("ShaderNodeAttribute", -1600, -250,
+                 attribute_type="OBJECT", attribute_name=GRAIN_ORIGIN_KEY)
+    direction = add("ShaderNodeAttribute", -1600, -450,
+                    attribute_type="OBJECT", attribute_name=GRAIN_DIR_KEY)
+    info = add("ShaderNodeObjectInfo", -1600, -650)
+
+    # Split the point into its distance along the pith and its offset off it.
+    rel = vmath("SUBTRACT", -1400, 0)
+    links.new(geometry.outputs["Object"], rel.inputs[0])
+    links.new(origin.outputs["Vector"], rel.inputs[1])
+    along = vmath("DOT_PRODUCT", -1200, -200)
+    links.new(rel.outputs["Vector"], along.inputs[0])
+    links.new(direction.outputs["Vector"], along.inputs[1])
+    axial = vmath("SCALE", -1000, -300)
+    links.new(direction.outputs["Vector"], axial.inputs[0])
+    links.new(along.outputs["Value"], axial.inputs[3])
+    radial = vmath("SUBTRACT", -800, 0)
+    links.new(rel.outputs["Vector"], radial.inputs[0])
+    links.new(axial.outputs["Vector"], radial.inputs[1])
+
+    # A lookup stretched along the fibres: fine across them, long along.
+    across = vmath("SCALE", -600, 150)
+    links.new(radial.outputs["Vector"], across.inputs[0])
+    across.inputs[3].default_value = 30.0
+    along_scaled = op("MULTIPLY", -800, -400, None, 1.2)
+    links.new(along.outputs["Value"], along_scaled.inputs[0])
+    lengthwise = vmath("SCALE", -600, -300)
+    links.new(direction.outputs["Vector"], lengthwise.inputs[0])
+    links.new(along_scaled.outputs["Value"], lengthwise.inputs[3])
+    fibre = vmath("ADD", -400, 0)
+    links.new(across.outputs["Vector"], fibre.inputs[0])
+    links.new(lengthwise.outputs["Vector"], fibre.inputs[1])
+
+    streak = add("ShaderNodeTexNoise", -200, 150)
+    streak.inputs["Scale"].default_value = 1.0
+    streak.inputs["Detail"].default_value = 8.0
+    streak.inputs["Roughness"].default_value = 0.6
+    links.new(fibre.outputs["Vector"], streak.inputs["Vector"])
+
+    # Growth rings, a few millimetres apart, wandering a little as a real
+    # tree's do.
+    wander = add("ShaderNodeTexNoise", -200, -200)
+    wander.inputs["Scale"].default_value = 0.2
+    wander.inputs["Detail"].default_value = 3.0
+    links.new(fibre.outputs["Vector"], wander.inputs["Vector"])
+    distance = vmath("LENGTH", -600, -600)
+    links.new(radial.outputs["Vector"], distance.inputs[0])
+    wobble = op("MULTIPLY_ADD", 0, -300, None, 0.012, -0.006)
+    links.new(wander.outputs["Fac"], wobble.inputs[0])
+    ring_pos = op("ADD", 150, -450)
+    links.new(distance.outputs["Value"], ring_pos.inputs[0])
+    links.new(wobble.outputs[0], ring_pos.inputs[1])
+    phase = op("MULTIPLY", 300, -450, None, 2.0 * math.pi / 0.0045)
+    links.new(ring_pos.outputs[0], phase.inputs[0])
+    wave = op("SINE", 450, -450)
+    links.new(phase.outputs[0], wave.inputs[0])
+    ring = op("MULTIPLY_ADD", 600, -450, None, 0.5, 0.5)
+    links.new(wave.outputs[0], ring.inputs[0])
+    # Latewood is a thin dark line, not half of every ring.
+    latewood = op("POWER", 750, -450, None, 4.0)
+    links.new(ring.outputs[0], latewood.inputs[0])
+
+    # Light, less the latewood lines, with a little difference per piece.
+    shade = op("MULTIPLY_ADD", 900, -200, None, 0.6, 0.2)
+    links.new(streak.outputs["Fac"], shade.inputs[0])
+    darker = op("MULTIPLY", 900, -450, None, 0.45 * contrast)
+    links.new(latewood.outputs[0], darker.inputs[0])
+    tone = op("SUBTRACT", 1050, -300)
+    links.new(shade.outputs[0], tone.inputs[0])
+    links.new(darker.outputs[0], tone.inputs[1])
+    piece = op("MULTIPLY_ADD", 900, -650, None, 0.25, -0.125)
+    links.new(info.outputs["Random"], piece.inputs[0])
+    value = op("ADD", 1200, -300)
+    value.use_clamp = True
+    links.new(tone.outputs[0], value.inputs[0])
+    links.new(piece.outputs[0], value.inputs[1])
+
+    ramp = add("ShaderNodeValToRGB", 1350, -300)
+    stops = ramp.color_ramp.elements
+    stops[0].position, stops[1].position = 0.0, 1.0
+    stops.new(0.55)
+    for stop, colour in zip(stops, palette):
+        stop.color = (*(_linear(c) for c in colour), 1.0)
+    links.new(value.outputs[0], ramp.inputs["Fac"])
+
+    roughness = op("MULTIPLY_ADD", 1350, -600, None, 0.25, 0.55)
+    links.new(streak.outputs["Fac"], roughness.inputs[0])
+    return ramp.outputs["Color"], roughness.outputs[0], tone.outputs[0]
+
+
+def _speckle_nodes(tree, palette, scale, per_piece):
+    """A mottled surface - stone, concrete, wool - varied per piece. Returns
+    (colour, height) sockets."""
+    nodes, links = tree.nodes, tree.links
+    geometry = nodes.new("ShaderNodeTexCoord")
+    geometry.location = (-900, 0)
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.location = (-700, 0)
+    noise.inputs["Scale"].default_value = scale
+    noise.inputs["Detail"].default_value = 8.0
+    links.new(geometry.outputs["Object"], noise.inputs["Vector"])
+    info = nodes.new("ShaderNodeObjectInfo")
+    info.location = (-700, -250)
+    piece = nodes.new("ShaderNodeMath")
+    piece.location = (-500, -250)
+    piece.operation = "MULTIPLY_ADD"
+    piece.inputs[1].default_value = per_piece
+    piece.inputs[2].default_value = -per_piece / 2.0
+    links.new(info.outputs["Random"], piece.inputs[0])
+    value = nodes.new("ShaderNodeMath")
+    value.location = (-300, 0)
+    value.operation = "ADD"
+    value.use_clamp = True
+    links.new(noise.outputs["Fac"], value.inputs[0])
+    links.new(piece.outputs[0], value.inputs[1])
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.location = (-150, 0)
+    stops = ramp.color_ramp.elements
+    stops[0].position, stops[1].position = 0.3, 0.7
+    stops.new(0.5)
+    for stop, colour in zip(stops, palette):
+        stop.color = (*(_linear(c) for c in colour), 1.0)
+    links.new(value.outputs[0], ramp.inputs["Fac"])
+    return ramp.outputs["Color"], noise.outputs["Fac"]
+
+
+def build_material(key, props):
+    """Create or rebuild one of the cabin's materials. Rebuilt from scratch
+    each time, so a change of finish always lands."""
+    blender_name, _ifc_name, _category, palette, transparency = _material_spec(key, props)
+    mat = bpy.data.materials.get(blender_name) or bpy.data.materials.new(blender_name)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+    links = tree.links
+
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.location = (1900, 0)
+    bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (1600, 0)
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+
+    colour = roughness = height = None
+    bump_strength = 0.0
+    if key in ("timber", "plywood"):
+        colour, roughness, height = _wood_nodes(
+            tree, palette, 1.0 if key == "timber" else 0.4
+        )
+        bump_strength = 0.08
+    elif key in ("slate", "concrete", "insulation"):
+        scale = {"slate": 8.0, "concrete": 6.0, "insulation": 40.0}[key]
+        colour, height = _speckle_nodes(tree, palette, scale, 0.3 if key == "slate" else 0.1)
+        _socket(bsdf, "Roughness").default_value = {
+            "slate": 0.7, "concrete": 0.9, "insulation": 1.0
+        }[key]
+        bump_strength = 0.15
+    elif key in ("metal", "steel"):
+        _socket(bsdf, "Metallic").default_value = 1.0
+        _socket(bsdf, "Base Color").default_value = (*(_linear(c) for c in palette[1]), 1.0)
+        # Galvanising is mottled: vary the sheen, not the colour.
+        geometry = tree.nodes.new("ShaderNodeTexCoord")
+        geometry.location = (900, -300)
+        noise = tree.nodes.new("ShaderNodeTexNoise")
+        noise.location = (1100, -300)
+        noise.inputs["Scale"].default_value = 25.0 if key == "metal" else 60.0
+        links.new(geometry.outputs["Object"], noise.inputs["Vector"])
+        spread = tree.nodes.new("ShaderNodeMath")
+        spread.location = (1300, -300)
+        spread.operation = "MULTIPLY_ADD"
+        spread.inputs[1].default_value = 0.2
+        spread.inputs[2].default_value = 0.25 if key == "metal" else 0.35
+        links.new(noise.outputs["Fac"], spread.inputs[0])
+        roughness = spread.outputs[0]
+    elif key == "glass":
+        _socket(bsdf, "Base Color").default_value = (*(_linear(c) for c in palette[1]), 1.0)
+        _socket(bsdf, "Roughness").default_value = 0.02
+        _socket(bsdf, "IOR").default_value = 1.5
+        transmission = _socket(bsdf, "Transmission Weight", "Transmission")
+        if transmission is not None:
+            transmission.default_value = 1.0
+        # See-through in the viewport as well, not only in a render.
+        _socket(bsdf, "Alpha").default_value = 0.25
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
+        elif hasattr(mat, "blend_method"):
+            mat.blend_method = "BLEND"
+
+    if colour is not None:
+        links.new(colour, _socket(bsdf, "Base Color"))
+    if roughness is not None:
+        links.new(roughness, _socket(bsdf, "Roughness"))
+    if height is not None and bump_strength > 0.0:
+        bump = tree.nodes.new("ShaderNodeBump")
+        bump.location = (1400, -500)
+        bump.inputs["Strength"].default_value = bump_strength
+        bump.inputs["Distance"].default_value = 0.002
+        links.new(height, bump.inputs["Height"])
+        links.new(bump.outputs["Normal"], _socket(bsdf, "Normal"))
+
+    # What solid view shows, and what IFC is given as the surface colour.
+    mat.diffuse_color = (*(_linear(c) for c in palette[1]), 1.0 - transparency * 0.75)
+    return mat
+
+
+def _set_grain(obj, origin, direction):
+    # In the object's own space, which the shaders read, so the grain stays
+    # put if the cabin is moved. Objects are built in place, so at this
+    # point that is the same as world space.
+    obj[GRAIN_ORIGIN_KEY] = (origin.x, origin.y, origin.z)
+    obj[GRAIN_DIR_KEY] = (direction.x, direction.y, direction.z)
+
+
+def _box_grain(obj, verts):
+    """A sawn piece's grain: along its longest side, from a pith off to one
+    side - where the tree's centre was - so the rings arch across its face
+    the way a board sawn from a log shows them."""
+    low = Vector((min(v[0] for v in verts), min(v[1] for v in verts), min(v[2] for v in verts)))
+    high = Vector((max(v[0] for v in verts), max(v[1] for v in verts), max(v[2] for v in verts)))
+    size = high - low
+    order = sorted(range(3), key=lambda i: size[i])
+    direction = Vector((0.0, 0.0, 0.0))
+    direction[order[2]] = 1.0
+    rng = random.Random(obj.name)
+    origin = (low + high) * 0.5
+    origin[order[0]] += rng.choice((-1.0, 1.0)) * rng.uniform(0.08, 0.25)
+    origin[order[1]] += rng.uniform(-0.05, 0.05)
+    _set_grain(obj, origin, direction)
+
+
+def assign_material(obj, key, materials):
+    obj[MATERIAL_KEY] = key
+    obj.data.materials.clear()
+    obj.data.materials.append(materials[key])
+
+
+def _update_finish(self, context):
+    """Recolour the timber straight away, rather than on the next generate."""
+    if bpy.data.materials.get(_MATERIALS["timber"][0]) is not None:
+        build_material("timber", self)
+    if context is not None and context.screen is not None:
+        for area in context.screen.areas:
+            area.tag_redraw()
+
+
+# --------------------------------------------------------------------------
 # properties
 # --------------------------------------------------------------------------
 
@@ -5003,6 +5390,18 @@ class LOGCABIN_Props(bpy.types.PropertyGroup):
         default=True,
     )
 
+    # appearance
+    timber_finish: EnumProperty(
+        name="Timber Finish",
+        description="How all the timber looks - logs, beams, boards and frames alike",
+        items=[
+            (key, label, f"{label} timber")
+            for key, (label, _ifc_name, _palette) in TIMBER_FINISHES.items()
+        ],
+        default="FRESH",
+        update=_update_finish,
+    )
+
     # internal walls
     internal_walls: CollectionProperty(type=LOGCABIN_InternalWall)
     active_internal: IntProperty(default=0)
@@ -5182,6 +5581,7 @@ class LOGCABIN_OT_generate(bpy.types.Operator):
             return {"CANCELLED"}
 
         coll = _get_collection(context)
+        materials = {key: build_material(key, props) for key in _MATERIALS}
 
         for index, (log, wall_name, course) in enumerate(records):
             creases = []
@@ -5203,6 +5603,8 @@ class LOGCABIN_OT_generate(bpy.types.Operator):
                 course,
             )
             _apply_shading(obj, props.shade_smooth, creases)
+            _set_grain(obj, log.p0, log.dir)
+            assign_material(obj, "timber", materials)
 
         for index, (x, y) in enumerate(piles):
             verts, faces = build_cylinder_mesh(
@@ -5213,6 +5615,7 @@ class LOGCABIN_OT_generate(bpy.types.Operator):
             )
             obj = _make_object(coll, f"Pile_{index:03d}", verts, faces, "pile")
             _apply_shading(obj, props.shade_smooth)
+            assign_material(obj, "concrete", materials)
 
         for log, name, kind in joists:
             creases = []
@@ -5226,11 +5629,17 @@ class LOGCABIN_OT_generate(bpy.types.Operator):
             )
             obj = _make_object(coll, name, verts, faces, kind)
             _apply_shading(obj, props.shade_smooth, creases)
+            _set_grain(obj, log.p0, log.dir)
+            assign_material(obj, _material_key(kind, name, props), materials)
 
         for name, verts, faces, kind in boxes:
             # Sawn timber, brackets and sheets are genuinely faceted.
             obj = _make_object(coll, name, verts, faces, kind)
             _apply_shading(obj, False)
+            key = _material_key(kind, name, props)
+            if key in ("timber", "plywood"):
+                _box_grain(obj, verts)
+            assign_material(obj, key, materials)
 
         tally = {}
         for entry in boxes:
@@ -5347,6 +5756,50 @@ def _assign_shape(ifc, element, item, body):
     )
 
 
+def _ifc_material(ifc, key, props, body):
+    """An IfcMaterial for one of the cabin's materials, carrying its colour,
+    and the style list to hang on each shape made of it. Returns (material,
+    styles). IFC2X3 wraps styles in an assignment and has no transparency or
+    category, so those are left out there."""
+    _blender_name, name, category, palette, transparency = _material_spec(key, props)
+    legacy = ifc.schema == "IFC2X3"
+    colour = ifc.create_entity(
+        "IfcColourRgb", Name=None, Red=palette[1][0], Green=palette[1][1], Blue=palette[1][2]
+    )
+    if legacy:
+        shading = ifc.create_entity("IfcSurfaceStyleShading", SurfaceColour=colour)
+    else:
+        shading = ifc.create_entity(
+            "IfcSurfaceStyleShading", SurfaceColour=colour, Transparency=transparency
+        )
+    style = ifc.create_entity("IfcSurfaceStyle", Name=name, Side="BOTH", Styles=[shading])
+    styles = (
+        [ifc.create_entity("IfcPresentationStyleAssignment", Styles=[style])]
+        if legacy
+        else [style]
+    )
+
+    if legacy:
+        material = ifc.create_entity("IfcMaterial", Name=name)
+    else:
+        material = ifc.create_entity("IfcMaterial", Name=name, Category=category)
+    # The material's own appearance, for viewers that colour by material.
+    swatch = ifc.create_entity("IfcStyledItem", Item=None, Styles=styles)
+    look = ifc.create_entity(
+        "IfcStyledRepresentation",
+        ContextOfItems=body,
+        RepresentationIdentifier="Style",
+        RepresentationType="Material",
+        Items=[swatch],
+    )
+    ifc.create_entity(
+        "IfcMaterialDefinitionRepresentation",
+        Representations=[look],
+        RepresentedMaterial=material,
+    )
+    return material, styles
+
+
 def _identity_placement(ifc, relative_to=None):
     point = ifc.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
     axes = ifc.create_entity("IfcAxis2Placement3D", Location=point)
@@ -5381,6 +5834,25 @@ class LOGCABIN_OT_to_ifc(bpy.types.Operator):
         storey = ifc.by_type("IfcBuildingStorey")[0]
         body = _body_context(ifcopenshell, ifc)
         storey_placement = getattr(storey, "ObjectPlacement", None)
+
+        import ifcopenshell.guid
+
+        props = context.scene.log_cabin
+        made_of = {}  # material key -> (IfcMaterial, styles, [elements])
+
+        def shape(element, obj):
+            """Give an element its geometry, coloured and tied to the
+            material its Blender object is made of."""
+            item = _tessellate(ifc, obj, unit_scale)
+            _assign_shape(ifc, element, item, body)
+            key = obj.get(MATERIAL_KEY)
+            if key not in _MATERIALS:
+                return
+            if key not in made_of:
+                made_of[key] = (*_ifc_material(ifc, key, props, body), [])
+            _material, styles, elements = made_of[key]
+            ifc.create_entity("IfcStyledItem", Item=item, Styles=styles)
+            elements.append(element)
 
         walls = {}
         wall_count = 0
@@ -5418,7 +5890,7 @@ class LOGCABIN_OT_to_ifc(bpy.types.Operator):
                     "root.create_entity", ifc, ifc_class="IfcMember", name=obj.name
                 )
                 member.ObjectPlacement = _identity_placement(ifc, storey_placement)
-                _assign_shape(ifc, member, _tessellate(ifc, obj, unit_scale), body)
+                shape(member, obj)
                 _run_api(
                     ifcopenshell,
                     "aggregate.assign_object",
@@ -5438,7 +5910,7 @@ class LOGCABIN_OT_to_ifc(bpy.types.Operator):
                     name=obj.name,
                 )
                 footing.ObjectPlacement = _identity_placement(ifc, storey_placement)
-                _assign_shape(ifc, footing, _tessellate(ifc, obj, unit_scale), body)
+                shape(footing, obj)
                 _run_api(
                     ifcopenshell,
                     "spatial.assign_container",
@@ -5537,7 +6009,7 @@ class LOGCABIN_OT_to_ifc(bpy.types.Operator):
                         name=obj.name,
                     )
                 element.ObjectPlacement = _identity_placement(ifc, storey_placement)
-                _assign_shape(ifc, element, _tessellate(ifc, obj, unit_scale), body)
+                shape(element, obj)
                 _run_api(
                     ifcopenshell,
                     "spatial.assign_container",
@@ -5548,11 +6020,20 @@ class LOGCABIN_OT_to_ifc(bpy.types.Operator):
                 )
                 floor_count += 1
 
+        # One association per material, rather than one per element.
+        for material, _styles, elements in made_of.values():
+            ifc.create_entity(
+                "IfcRelAssociatesMaterial",
+                GlobalId=ifcopenshell.guid.new(),
+                RelatedObjects=elements,
+                RelatingMaterial=material,
+            )
+
         self.report(
             {"INFO"},
             f"Created {wall_count} walls, {member_count} logs, "
-            f"{footing_count} footings, {floor_count} floor parts. "
-            f"Save via Bonsai to write the IFC file.",
+            f"{footing_count} footings, {floor_count} floor parts, "
+            f"{len(made_of)} materials. Save via Bonsai to write the IFC file.",
         )
         return {"FINISHED"}
 
@@ -5670,6 +6151,10 @@ class LOGCABIN_PT_basic(_CabinPanel, bpy.types.Panel):
         sub = body.column()
         sub.enabled = props.roof_covering != "NONE"
         sub.prop(props, "roof_pitch")
+
+        body.separator()
+        body.label(text="Appearance")
+        body.prop(props, "timber_finish")
 
         layout.separator()
         self.body(layout).label(text="Internal Walls")
