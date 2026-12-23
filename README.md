@@ -4,6 +4,8 @@ Is there a demand for modelling traditional log cabins as IFC files?
 s
 Probably not. Still, as a hobby project, I started to explore how to properly model IFC log cabins of natural-looking logs with randomised variations. The models include engineering principles such as mechanical fit, the minimisation of mechanical fasteners by notching the logs, and cascarding principles for air and water tightness.
 
+![Log cabin generated with the IFC Log Cabin addon](images/log-cabin.png)
+
 Here a short AI description of what the Blender addon can do:
 
 **IFC Log Cabin** is a single-file Blender addon (Blender 4.2+) that generates a complete scribe-fit, saddle-notched log cabin from a handful of parameters and converts it to IFC elements in an open [Bonsai](https://bonsaibim.org) project. It lives in the 3D Viewport sidebar under *Log Cabin*.
