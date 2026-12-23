@@ -29,3 +29,9 @@ Here a short AI description of what the Blender addon can do:
 - **Mechanical fit over fasteners.** Logs are held by their own notches and grooves, as in traditional log building, and openings are detailed to allow for the seasonal swelling and shrinking of the wall.
 - **Fixed-topology cross-sections.** Each log section is a circle whose underside is replaced by the groove arc and the flat of any saddle notch. The outline always has the same number of points, so the mesh never needs resampling.
 
+### Detailed view
+
+A cutaway of the same cabin, showing the notched corners, the ceiling joists and decking, the ridge and purlins, the roof build-up from sheathing to laths and covering, and the framed door and window openings.
+
+![Cutaway of a log cabin showing the structure and roof build-up](images/log-cabin-cutaway.png)
+
